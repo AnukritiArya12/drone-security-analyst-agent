@@ -185,10 +185,10 @@ def evaluate_rules(
                 )
             )
 
-    # Rule 7: Drone safety rule — low battery while actively patrolling (skip docked or returning).
+    # Rule 7: Drone safety rule — low battery ONLY while actively patrolling.
     if (
         frame.telemetry.battery_pct <= policy["low_battery_threshold_pct"]
-        and frame.telemetry.drone_state not in ("docked", "returning")
+        and frame.telemetry.drone_state.strip().lower() == "patrolling"
     ):
         alerts.append(
             SecurityAlert(

@@ -89,12 +89,12 @@ def _assess_single_entity(
     first = dets[0]
     sighting_count = len(dets)
     identity_confidence = "confirmed" if first.identifier else "unconfirmed"
-    visit_count, dwell_minutes = _compute_visits_and_span(
+    ordered_dets, visit_count, dwell_minutes = _compute_visits_and_span(
         dets,
         visit_separation=policy["visit_separation_minutes"],
     )
     prior_visits = historical_counts.get(key, 0) if identity_confidence == "confirmed" else 0
-    timeline = [f"Frame {d.frame_id} ({d.zone} @ {d.timestamp}: {d.activity})" for d in dets]
+    timeline = [f"Frame {d.frame_id} ({d.zone} @ {d.timestamp}: {d.activity})" for d in ordered_dets]
 
     suspicious_reasons: List[str] = []
     unusual_indicators: Dict[str, str] = {}
@@ -193,36 +193,47 @@ def _assess_single_entity(
 def _compute_visits_and_span(
     dets: List[Detection],
     visit_separation: int,
-) -> Tuple[int, int]:
-    """Count separate visits and estimated observation span handling midnight rollover."""
-    valid_minutes: List[int] = []
-    for d in dets:
-        mins = _to_minutes(d.timestamp)
-        if mins is not None:
-            valid_minutes.append(mins)
+) -> Tuple[List[Detection], int, int]:
+    """Sort detections chronologically, count separate visits, and estimate observation span."""
+    if not dets:
+        return [], 0, 0
 
-    if not valid_minutes:
-        return len(dets), 0
-
-    # Unwrap chronological midnight rollover (e.g. 23:50 -> 00:10 becomes 1430 -> 1450).
-    unwrapped: List[int] = [valid_minutes[0]]
+    # Sort by frame_id first to establish observation sequence, then unwrap midnight rollover.
+    by_frame = sorted(dets, key=lambda d: d.frame_id)
+    timed: List[Tuple[int, Detection]] = []
+    untimed: List[Detection] = []
     day_offset = 0
-    for m in valid_minutes[1:]:
-        candidate = m + day_offset
-        if candidate < unwrapped[-1] - 60:
-            day_offset += 1440
-            candidate = m + day_offset
-        unwrapped.append(candidate)
+    prev_unwrapped: Optional[int] = None
 
+    for d in by_frame:
+        mins = _to_minutes(d.timestamp)
+        if mins is None:
+            untimed.append(d)
+            continue
+        candidate = mins + day_offset
+        # Only treat as midnight rollover when transitioning from late night (>=20:00) to early morning (<06:00).
+        if prev_unwrapped is not None and (prev_unwrapped % 1440) >= 1200 and mins < 360:
+            day_offset += 1440
+            candidate = mins + day_offset
+        prev_unwrapped = candidate
+        timed.append((candidate, d))
+
+    timed.sort(key=lambda item: (item[0], item[1].frame_id))
+    ordered_dets = [d for _, d in timed] + untimed
+
+    if not timed:
+        return ordered_dets, len(ordered_dets), 0
+
+    unwrapped = [m for m, _ in timed]
     span = max(0, unwrapped[-1] - unwrapped[0])
 
     # Separate visits only when consecutive sightings are > visit_separation minutes apart.
     visits = 1
     for prev, curr in zip(unwrapped, unwrapped[1:]):
-        if abs(curr - prev) > visit_separation:
+        if curr - prev > visit_separation:
             visits += 1
 
-    return visits, span
+    return ordered_dets, visits, span
 
 
 def _to_minutes(timestamp: str) -> Optional[int]:

@@ -19,7 +19,7 @@ from langgraph.graph import END, START, StateGraph
 
 from src.analyzer import FrameAnalyzer
 from src.behaviour import assess_behaviours
-from src.indexer import FrameIndexer
+from src.indexer import FrameIndexer, is_valid_timestamp
 from src.models import BehaviourAssessment, Detection, PatrolReport, SecurityAlert, VideoFrame
 from src.qa_engine import answer_question, generate_one_sentence_summary
 from src.rules import evaluate_rules
@@ -51,7 +51,6 @@ class DroneSecurityAgent:
         self.analyzer = FrameAnalyzer()
         self.indexer = FrameIndexer(db_path=db_path)
         self.last_report: Optional[PatrolReport] = None
-        self._patrol_counter = 0
         self.graph = self._build_graph()
 
     def _build_graph(self):
@@ -172,6 +171,7 @@ class DroneSecurityAgent:
             frame_alerts = [a for a in alerts if a.frame_id == frame.frame_id]
             self.indexer.index_frame(frame, frame_dets, frame_alerts, patrol_id=patrol_id)
 
+        self.indexer.index_alerts(patrol_id, alerts)
         trace = [*state.get("execution_trace", []), "frame_indexing"]
         return {"execution_trace": trace}
 
@@ -210,6 +210,9 @@ class DroneSecurityAgent:
                 )
             checked_alerts.append(alert)
 
+        if checked_alerts:
+            self.indexer.index_alerts(patrol_id, checked_alerts)
+
         trace = [*state.get("execution_trace", []), "evidence_verification"]
         return {"alerts": checked_alerts, "execution_trace": trace}
 
@@ -245,10 +248,19 @@ class DroneSecurityAgent:
         scenario_name: str = "Custom Patrol",
         patrol_id: Optional[str] = None,
     ) -> PatrolReport:
-        """Run the LangGraph patrol workflow over an ordered list of VideoFrames."""
+        """Validate inputs and run the LangGraph patrol workflow over VideoFrames."""
+        seen_ids: set[int] = set()
+        for frame in frames:
+            if frame.frame_id in seen_ids:
+                raise ValueError(f"Duplicate frame_id detected in patrol: {frame.frame_id}")
+            seen_ids.add(frame.frame_id)
+            if not is_valid_timestamp(frame.telemetry.timestamp):
+                raise ValueError(
+                    f"Invalid timestamp '{frame.telemetry.timestamp}' on frame {frame.frame_id}."
+                )
+
         if patrol_id is None:
-            self._patrol_counter += 1
-            patrol_id = f"patrol-{self._patrol_counter}"
+            patrol_id = self.indexer.get_next_patrol_id()
 
         result = self.graph.invoke(
             {

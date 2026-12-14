@@ -79,6 +79,26 @@ class FrameIndexer:
                 """
             )
             self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    patrol_id TEXT NOT NULL,
+                    frame_id INTEGER NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    zone TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    rule_name TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    recommendation TEXT NOT NULL,
+                    evidence TEXT NOT NULL,
+                    verified INTEGER NOT NULL DEFAULT 0,
+                    verification_reason TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY (patrol_id)
+                        REFERENCES patrols(patrol_id) ON DELETE CASCADE
+                )
+                """
+            )
+            self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_frames_patrol_time ON frames(patrol_id, timestamp)"
             )
             self.conn.execute(
@@ -89,6 +109,9 @@ class FrameIndexer:
             )
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_detections_label ON detections(label)"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alerts_patrol_time ON alerts(patrol_id, timestamp)"
             )
 
     def _migrate_legacy_frames_if_needed(self) -> None:
@@ -140,19 +163,66 @@ class FrameIndexer:
             "SELECT name FROM sqlite_master WHERE type='table' AND name='detections'"
         ).fetchone()
         if det_exists:
-            self.conn.execute("DROP TABLE detections")
+            det_cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(detections)").fetchall()
+            }
+            if "patrol_id" not in det_cols:
+                self.conn.execute("ALTER TABLE detections RENAME TO detections_legacy")
+                self.conn.execute(
+                    """
+                    CREATE TABLE detections (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        patrol_id TEXT NOT NULL DEFAULT 'patrol-1',
+                        frame_id INTEGER NOT NULL,
+                        timestamp TEXT NOT NULL,
+                        zone TEXT NOT NULL,
+                        object_type TEXT NOT NULL,
+                        label TEXT NOT NULL,
+                        identifier TEXT,
+                        authorized INTEGER NOT NULL DEFAULT 0,
+                        activity TEXT NOT NULL,
+                        log_message TEXT NOT NULL,
+                        FOREIGN KEY (patrol_id, frame_id)
+                            REFERENCES frames(patrol_id, frame_id) ON DELETE CASCADE
+                    )
+                    """
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO detections
+                    (patrol_id, frame_id, timestamp, zone, object_type, label, identifier, authorized, activity, log_message)
+                    SELECT 'legacy-patrol', frame_id, timestamp, zone, object_type, label, NULL, 0, activity, log_message
+                    FROM detections_legacy
+                    """
+                )
+                self.conn.execute("DROP TABLE detections_legacy")
 
     def register_patrol(self, patrol_id: str, scenario_name: str) -> None:
-        """Register or update a patrol session record."""
+        """Register or safely update a patrol session record without cascading deletes."""
         now = datetime.now(timezone.utc).isoformat()
         with self.conn:
             self.conn.execute(
                 """
-                INSERT OR REPLACE INTO patrols (patrol_id, scenario_name, created_at)
+                INSERT INTO patrols (patrol_id, scenario_name, created_at)
                 VALUES (?, ?, ?)
+                ON CONFLICT(patrol_id) DO UPDATE SET
+                    scenario_name = excluded.scenario_name
                 """,
                 (patrol_id, scenario_name, now),
             )
+
+    def get_next_patrol_id(self) -> str:
+        """Generate a collision-free patrol_id across restarts using persisted patrols."""
+        rows = self.conn.execute("SELECT patrol_id FROM patrols").fetchall()
+        max_num = 0
+        for row in rows:
+            pid = row["patrol_id"]
+            if pid.startswith("patrol-"):
+                suffix = pid[len("patrol-"):]
+                if suffix.isdigit():
+                    max_num = max(max_num, int(suffix))
+        return f"patrol-{max_num + 1}"
 
     def list_patrols(self) -> List[Dict[str, Any]]:
         """Return all recorded patrols ordered chronologically."""
@@ -187,9 +257,17 @@ class FrameIndexer:
             )
             self.conn.execute(
                 """
-                INSERT OR REPLACE INTO frames
+                INSERT INTO frames
                 (patrol_id, frame_id, timestamp, zone, altitude_m, battery_pct, description, objects_csv, alert_count)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(patrol_id, frame_id) DO UPDATE SET
+                    timestamp = excluded.timestamp,
+                    zone = excluded.zone,
+                    altitude_m = excluded.altitude_m,
+                    battery_pct = excluded.battery_pct,
+                    description = excluded.description,
+                    objects_csv = excluded.objects_csv,
+                    alert_count = excluded.alert_count
                 """,
                 (
                     patrol_id,
@@ -228,6 +306,58 @@ class FrameIndexer:
                         det.log_message,
                     ),
                 )
+
+    def index_alerts(self, patrol_id: str, alerts: List[SecurityAlert]) -> None:
+        """Persist verified/unverified alerts for a patrol without duplicating rows."""
+        with self.conn:
+            self.conn.execute("DELETE FROM alerts WHERE patrol_id = ?", (patrol_id,))
+            for alert in alerts:
+                self.conn.execute(
+                    """
+                    INSERT INTO alerts
+                    (patrol_id, frame_id, timestamp, zone, severity, rule_name, message,
+                     recommendation, evidence, verified, verification_reason)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        patrol_id,
+                        alert.frame_id,
+                        alert.timestamp,
+                        alert.zone,
+                        alert.severity,
+                        alert.rule_name,
+                        alert.message,
+                        alert.recommendation,
+                        alert.evidence,
+                        1 if alert.verified else 0,
+                        alert.verification_reason,
+                    ),
+                )
+
+    def get_alerts(
+        self,
+        patrol_id: Optional[str] = None,
+        night_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve persisted alerts from SQLite (for one patrol or all patrols)."""
+        if patrol_id:
+            rows = self.conn.execute(
+                "SELECT * FROM alerts WHERE patrol_id = ? ORDER BY timestamp ASC, frame_id ASC",
+                (patrol_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM alerts ORDER BY patrol_id ASC, timestamp ASC, frame_id ASC"
+            ).fetchall()
+
+        results = [dict(r) for r in rows]
+        if night_only:
+            results = [
+                r for r in results
+                if is_valid_timestamp(r["timestamp"])
+                and (int(r["timestamp"].split(":")[0]) >= 22 or int(r["timestamp"].split(":")[0]) < 5)
+            ]
+        return results
 
     def get_frame_by_id(
         self,
@@ -378,7 +508,8 @@ _STOPWORDS = {
     "show", "all", "events", "event", "frames", "frame", "find", "me",
     "get", "list", "the", "a", "an", "with", "for", "at", "in", "by",
     "on", "to", "of", "is", "was", "were", "any", "there", "what", "did",
-    "when", "last", "seen", "happened", "near",
+    "when", "last", "seen", "happened", "near", "patrol", "patrols",
+    "previous", "past", "history",
 }
 
 

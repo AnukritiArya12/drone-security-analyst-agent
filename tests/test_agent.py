@@ -220,6 +220,111 @@ class TestDroneSecurityAgent(unittest.TestCase):
         self.assertIn("15:30", self.agent.ask("When was the truck last seen?"))
         self.assertIn("Insufficient indexed evidence", self.agent.ask("Did a helicopter land?"))
 
+    # --- Final Targeted Regression Tests ---
+
+    def test_sqlite_upsert_preserves_history_and_legacy_migration(self) -> None:
+        """Verify ON CONFLICT DO UPDATE avoids cascade deletes and legacy detections migrate."""
+        import sqlite3
+        from src.indexer import FrameIndexer
+
+        self.agent.process_patrol(
+            [VideoFrame(1, "Blue Ford F150 spotted at garage", Telemetry("12:00", "garage", 12.0, 90))],
+            scenario_name="Initial",
+            patrol_id="patrol-keep",
+        )
+        # Re-registering same patrol_id must NOT cascade-delete its frames/detections.
+        self.agent.indexer.register_patrol("patrol-keep", "Updated Name")
+        self.assertEqual(len(self.agent.indexer.search(patrol_id="patrol-keep")), 1)
+        self.assertEqual(len(self.agent.indexer.get_entity_history(patrol_id="patrol-keep")), 1)
+
+        # Legacy DB without patrol_id should migrate both frames and detections safely.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            legacy_db = str(Path(tmpdir) / "legacy.db")
+            conn = sqlite3.connect(legacy_db)
+            conn.execute(
+                "CREATE TABLE frames (frame_id INTEGER PRIMARY KEY, timestamp TEXT, zone TEXT, altitude_m REAL, battery_pct INTEGER, description TEXT, objects_csv TEXT, alert_count INTEGER)"
+            )
+            conn.execute(
+                "CREATE TABLE detections (id INTEGER PRIMARY KEY AUTOINCREMENT, frame_id INTEGER, timestamp TEXT, zone TEXT, object_type TEXT, label TEXT, activity TEXT, log_message TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO frames VALUES (1, '12:00', 'garage', 12.0, 90, 'Blue Ford F150', 'Blue Ford F150', 0)"
+            )
+            conn.execute(
+                "INSERT INTO detections (frame_id, timestamp, zone, object_type, label, activity, log_message) VALUES (1, '12:00', 'garage', 'vehicle', 'Blue Ford F150', 'spotted', 'Blue Ford F150 spotted at garage, 12:00.')"
+            )
+            conn.commit()
+            conn.close()
+
+            migrated = FrameIndexer(db_path=legacy_db)
+            self.assertEqual(len(migrated.search(patrol_id="legacy-patrol")), 1)
+            self.assertEqual(len(migrated.get_entity_history(patrol_id="legacy-patrol")), 1)
+            migrated.conn.close()
+
+    def test_drone_battery_only_alerts_when_patrolling(self) -> None:
+        """Verify idle/docked/returning states never trigger low-battery alerts."""
+        for state in ("docked", "returning", "idle", "charging"):
+            rep = self.agent.process_patrol(
+                [VideoFrame(1, "Clear", Telemetry("14:00", "driveway", 0.0, 10, state))]
+            )
+            self.assertEqual(rep.alerts, [], f"Expected no alerts for state={state}")
+
+    def test_chronological_sorting_for_out_of_order_observations(self) -> None:
+        """Verify out-of-order timestamps are sorted chronologically before span/visit calc."""
+        frames = [
+            VideoFrame(1, "Red Toyota Camry plate TOY-1 spotted at garage", Telemetry("15:30", "garage", 12.0, 85)),
+            VideoFrame(2, "Red Toyota Camry plate TOY-1 spotted at main gate", Telemetry("09:00", "main gate", 12.0, 90)),
+        ]
+        report = self.agent.process_patrol(frames)
+        b = report.behaviour_assessments[0]
+        self.assertEqual(b.visit_count, 2)
+        self.assertEqual(b.dwell_minutes, 390)
+        self.assertTrue(b.timeline[0].startswith("Frame 2 (main gate @ 09:00"))
+
+    def test_historical_alerts_and_chronological_last_seen_qa(self) -> None:
+        """Verify all-patrol alert queries hit SQLite and last-seen returns latest timestamp."""
+        self.agent.process_patrol(
+            [
+                VideoFrame(1, "Person loitering at main gate", Telemetry("00:01", "main gate", 10.0, 95)),
+                VideoFrame(2, "Blue Ford F150 truck spotted at main gate", Telemetry("09:00", "main gate", 12.0, 92)),
+            ],
+            patrol_id="patrol-old",
+        )
+        self.agent.process_patrol(
+            [
+                VideoFrame(1, "Blue Ford F150 truck spotted at garage", Telemetry("16:00", "garage", 12.0, 90)),
+            ],
+            patrol_id="patrol-new",
+        )
+        self.assertIn("No security or safety alerts", self.agent.ask("Were there any alerts?"))
+        hist_alerts = self.agent.ask("Were there any alerts in previous patrols?")
+        self.assertIn("patrol-old", hist_alerts)
+        self.assertIn("00:01", hist_alerts)
+        self.assertIn("16:00", self.agent.ask("When was the truck last seen in all patrols?"))
+
+    def test_persistent_patrol_id_no_collision_and_input_validation(self) -> None:
+        """Verify patrol IDs do not collide across restarts and invalid inputs raise ValueError."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "persistent.db")
+            agent1 = DroneSecurityAgent(db_path=db_file)
+            r1 = agent1.process_patrol([VideoFrame(1, "Empty driveway", Telemetry("10:00", "driveway", 12.0, 90))])
+            agent1.indexer.conn.close()
+
+            agent2 = DroneSecurityAgent(db_path=db_file)
+            r2 = agent2.process_patrol([VideoFrame(1, "Empty driveway", Telemetry("11:00", "driveway", 12.0, 88))])
+            self.assertEqual(r1.patrol_id, "patrol-1")
+            self.assertEqual(r2.patrol_id, "patrol-2")
+            self.assertEqual(len(agent2.indexer.list_patrols()), 2)
+
+            with self.assertRaises(ValueError):
+                agent2.process_patrol([
+                    VideoFrame(1, "Frame A", Telemetry("10:00", "garage", 12.0, 90)),
+                    VideoFrame(1, "Frame B", Telemetry("10:05", "garage", 12.0, 89)),
+                ])
+            with self.assertRaises(ValueError):
+                agent2.process_patrol([VideoFrame(1, "Bad time", Telemetry("25:99", "garage", 12.0, 90))])
+            agent2.indexer.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

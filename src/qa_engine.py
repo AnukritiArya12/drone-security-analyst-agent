@@ -104,30 +104,31 @@ def _retrieve_grounded_facts(
         ]
         return f"Indexed events near {matched_zone}:\n" + "\n".join(lines)
 
-    # 4. Last-seen query (e.g. "When was the truck last seen?").
+    # 4. Last-seen query (e.g. "When was the truck last seen?") — chronologically latest match.
     if "last seen" in q or "when was" in q:
         matches = indexer.search(keyword=raw_question, patrol_id=patrol_id)
         if not matches:
             return f"Could not find indexed sightings matching '{raw_question}'."
+        matches.sort(key=lambda r: (r["timestamp"], r["patrol_id"], r["frame_id"]))
         last = matches[-1]
         return (
             f"Last seen in [{last['patrol_id']}] Frame #{last['frame_id']} at "
             f"{last['timestamp']} near {last['zone']}: \"{last['description']}\""
         )
 
-    # 5. Alerts query.
+    # 5. Alerts query — retrieve actual persisted alerts from SQLite (current or all patrols).
     if any(w in q for w in ("alert", "warning", "danger", "midnight")):
-        if not report.alerts:
-            return "No security or safety alerts were raised during this patrol."
-        relevant = report.alerts
-        if "midnight" in q or "night" in q:
-            relevant = [a for a in report.alerts if _is_night_timestamp(a.timestamp)]
-            if not relevant:
-                return "No nighttime or midnight alerts were raised during this patrol."
+        night_only = "midnight" in q or "night" in q
+        db_alerts = indexer.get_alerts(patrol_id=patrol_id, night_only=night_only)
+        if not db_alerts:
+            if night_only:
+                return "No nighttime or midnight alerts were raised in the queried patrol scope."
+            return "No security or safety alerts were raised in the queried patrol scope."
         lines = [
-            f"- [{a.severity}] Frame #{a.frame_id} ({a.timestamp} @ {a.zone}): {a.message} "
-            f"[{a.verification_reason or ('Evidence Reference Verified' if a.verified else 'Unverified')}]"
-            for a in relevant
+            f"- [{a['severity']}] [{a['patrol_id']}] Frame #{a['frame_id']} "
+            f"({a['timestamp']} @ {a['zone']}): {a['message']} "
+            f"[{a['verification_reason'] or ('Evidence Reference Verified' if a['verified'] else 'Unverified')}]"
+            for a in db_alerts
         ]
         return "Alerts raised:\n" + "\n".join(lines)
 
