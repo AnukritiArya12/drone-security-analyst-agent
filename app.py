@@ -6,6 +6,7 @@ Run locally:
 
 import streamlit as st
 
+from src.behaviour import list_loaded_skills, load_skill_policy
 from src.indexer import is_valid_timestamp
 from src.models import Telemetry, VideoFrame
 from src.pipeline import DroneSecurityAgent
@@ -304,6 +305,16 @@ def _render_architecture_tab(report) -> None:
     st.subheader("LangGraph Agent Workflow & Production Scalability")
     if report.execution_trace:
         st.success("Last LangGraph execution trace: `" + " -> ".join(report.execution_trace) + "`")
+
+    skills = list_loaded_skills()
+    if skills:
+        policy = load_skill_policy()
+        st.info(
+            f"**Active Agent Skills (`skills/`):** {', '.join(skills)} | "
+            f"Thresholds: `dwell={policy['prolonged_dwell_minutes']}m`, "
+            f"`repeats={policy['repeat_visit_threshold']}`, "
+            f"`low_battery={policy['low_battery_threshold_pct']}%`"
+        )
     st.markdown(
         """
         **1. 6-Node LangGraph Agent (`src/pipeline.py`):**

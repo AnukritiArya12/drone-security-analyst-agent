@@ -7,6 +7,7 @@ so the Evidence Verification node and dashboard can trace why it fired.
 from typing import Counter, Dict, List, Optional, Set
 
 from src.analyzer import build_entity_key
+from src.behaviour import load_skill_policy
 from src.models import BehaviourAssessment, Detection, SecurityAlert, VideoFrame
 
 
@@ -21,8 +22,9 @@ def evaluate_rules(
 ) -> List[SecurityAlert]:
     """Run all security and safety rules against a single frame."""
     alerts: List[SecurityAlert] = []
+    policy = load_skill_policy()
     hour = _parse_hour(frame.telemetry.timestamp)
-    is_night = hour >= 22 or hour < 5
+    is_night = hour >= policy["night_start_hour"] or hour < policy["night_end_hour"]
     zone_lower = frame.telemetry.zone.lower()
     base_evidence = (
         f"Frame #{frame.frame_id} ({frame.telemetry.timestamp}, {frame.telemetry.zone}, "
@@ -103,7 +105,12 @@ def evaluate_rules(
         # Rule 5: Consolidated repeated vehicle sighting (at most one alert per vehicle key).
         count = entity_counts.get(key, 0)
         already_alerted = alerted_repeat_keys is not None and key in alerted_repeat_keys
-        if det.object_type == "vehicle" and count >= 2 and not is_authorized and not already_alerted:
+        if (
+            det.object_type == "vehicle"
+            and count >= policy["repeat_visit_threshold"]
+            and not is_authorized
+            and not already_alerted
+        ):
             if alerted_repeat_keys is not None:
                 alerted_repeat_keys.add(key)
 
@@ -137,7 +144,7 @@ def evaluate_rules(
         if (
             det.object_type == "vehicle"
             and behaviour is not None
-            and behaviour.dwell_minutes >= 120
+            and behaviour.dwell_minutes >= policy["prolonged_dwell_minutes"]
             and not is_authorized
             and not already_park_alerted
             and det.activity in ("parked", "idling", "spotted")
@@ -161,7 +168,10 @@ def evaluate_rules(
             )
 
     # Rule 7: Drone safety rule — low battery while actively patrolling (skip if docked or already returning).
-    if frame.telemetry.battery_pct <= 20 and frame.telemetry.drone_state not in ("docked", "returning"):
+    if (
+        frame.telemetry.battery_pct <= policy["low_battery_threshold_pct"]
+        and frame.telemetry.drone_state not in ("docked", "returning")
+    ):
         alerts.append(
             SecurityAlert(
                 frame_id=frame.frame_id,
