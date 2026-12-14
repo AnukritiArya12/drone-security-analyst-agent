@@ -1,7 +1,7 @@
 """Data models for the Drone Security Analyst Agent.
 
-Every stage of the LangGraph workflow passes around these simple, typed
-structures so the data flow is easy to read, debug, and explain.
+Every stage of the 6-node LangGraph workflow passes around these simple,
+typed structures so the data flow is easy to read, debug, and explain.
 """
 
 from dataclasses import dataclass, field
@@ -41,6 +41,7 @@ class Detection:
     log_message: str      # Human-readable log, e.g. "Blue Ford F150 spotted at garage, 12:00."
     raw_description: str  # Original frame text for full-text search
     identifier: Optional[str] = None  # Optional license plate or unique ID if observed
+    authorized: bool = False          # True only if this specific entity is marked authorized
 
 
 @dataclass
@@ -55,7 +56,9 @@ class SecurityAlert:
     message: str          # e.g. "Person loitering at main gate, 00:01."
     recommendation: str   # Actionable next step for the property owner
     evidence: str = ""    # Supporting frame description & telemetry reference
-    verified: bool = False  # Set True by the Evidence Verification node
+    verified: bool = False  # True when evidence reference matches indexed SQLite frame
+    patrol_id: str = "patrol-1"
+    verification_reason: str = ""
 
 
 @dataclass
@@ -66,10 +69,12 @@ class BehaviourAssessment:
     label: str
     object_type: str
     classification: str   # "NORMAL", "UNKNOWN", "UNUSUAL", or "SUSPICIOUS"
-    visit_count: int
-    dwell_minutes: int
+    visit_count: int      # Separate visits (separated by > visit_separation_minutes)
+    dwell_minutes: int    # Estimated observation span in minutes
     timeline: List[str] = field(default_factory=list)
     reasons: List[str] = field(default_factory=list)
+    sighting_count: int = 1
+    identity_confidence: str = "unconfirmed"  # "confirmed" or "unconfirmed"
 
 
 @dataclass
@@ -78,6 +83,7 @@ class PatrolReport:
 
     scenario_name: str
     frames_processed: int
+    patrol_id: str = "patrol-1"
     detections: List[Detection] = field(default_factory=list)
     alerts: List[SecurityAlert] = field(default_factory=list)
     summary: str = ""

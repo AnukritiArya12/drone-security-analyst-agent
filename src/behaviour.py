@@ -1,19 +1,18 @@
 """Behaviour Intelligence Skills for the Drone Security Analyst Agent.
 
-Classifies tracked entities into four explainable categories:
-- NORMAL: Expected deliveries, authorized entities, or routine daytime sightings.
-- UNKNOWN: First-time visitors with insufficient history and no risk indicators.
-- UNUSUAL: Unexpected night arrival, repeated visits, or prolonged parking/dwell time.
-- SUSPICIOUS: Loitering, fence climbing, restricted-zone entry, night idling, or
-  multiple correlated concerning indicators.
+Loads configurable policy parameters from skills/*.md (with safe defaults) and
+classifies tracked entities into NORMAL, UNKNOWN, UNUSUAL, or SUSPICIOUS.
 
-Design principle: Never classify a first-time visitor or nighttime activity as
-automatically SUSPICIOUS without supporting behavioural indicators.
+Key design principles:
+- Entity-specific authorization (never frame-wide, never matches 'unauthorized').
+- Distinguishes raw frame sightings from continuous presence and separate visits.
+- Handles midnight rollover safely in dwell-time estimation (e.g. 23:50 -> 00:10 = 20m).
+- Never marks a first-time visitor or nighttime presence alone as SUSPICIOUS.
 """
 
 import re
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from src.analyzer import build_entity_key
 from src.models import BehaviourAssessment, Detection
@@ -22,24 +21,30 @@ _SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 _DEFAULT_POLICY: Dict[str, int] = {
     "prolonged_dwell_minutes": 120,
     "repeat_visit_threshold": 2,
+    "visit_separation_minutes": 30,
     "night_start_hour": 22,
     "night_end_hour": 5,
     "low_battery_threshold_pct": 20,
 }
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
 def load_skill_policy() -> Dict[str, int]:
-    """Read numeric policy thresholds from skills/*.md (with safe defaults)."""
+    """Read numeric policy thresholds from skills/*.md with safe defaults."""
     policy = dict(_DEFAULT_POLICY)
     if not _SKILLS_DIR.exists():
         return policy
 
     for md_file in _SKILLS_DIR.glob("*.md"):
-        text = md_file.read_text(encoding="utf-8")
-        for key in policy:
-            match = re.search(rf"`{key}`\s*:\s*(\d+)", text)
+        try:
+            text = md_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for key, default_val in _DEFAULT_POLICY.items():
+            match = re.search(rf"`{key}`\s*:\s*(-?\d+)", text)
             if match:
-                policy[key] = int(match.group(1))
+                val = int(match.group(1))
+                policy[key] = val if val > 0 else default_val
     return policy
 
 
@@ -54,15 +59,23 @@ def assess_behaviours(
     detections: List[Detection],
     historical_counts: Optional[Dict[str, int]] = None,
 ) -> List[BehaviourAssessment]:
-    """Evaluate behaviour classifications for every unique entity in the patrol."""
+    """Evaluate behaviour classifications for every tracked entity in the patrol."""
+    policy = load_skill_policy()
     grouped: Dict[str, List[Detection]] = {}
     for det in detections:
-        key = build_entity_key(det.label, det.identifier)
+        key = build_entity_key(
+            det.label,
+            det.identifier,
+            object_type=det.object_type,
+            frame_id=det.frame_id,
+        )
         grouped.setdefault(key, []).append(det)
 
     assessments: List[BehaviourAssessment] = []
     for key, entity_dets in grouped.items():
-        assessments.append(_assess_single_entity(key, entity_dets, historical_counts or {}))
+        assessments.append(
+            _assess_single_entity(key, entity_dets, historical_counts or {}, policy)
+        )
     return assessments
 
 
@@ -70,26 +83,31 @@ def _assess_single_entity(
     key: str,
     dets: List[Detection],
     historical_counts: Dict[str, int],
+    policy: Dict[str, int],
 ) -> BehaviourAssessment:
-    """Classify one entity using its detections, dwell time, and historical visits."""
+    """Classify one entity using sightings, separate visits, dwell span, and history."""
     first = dets[0]
-    visit_count = len(dets)
-    prior_visits = historical_counts.get(key, 0)
-    dwell_minutes = _estimate_dwell_minutes(dets)
+    sighting_count = len(dets)
+    identity_confidence = "confirmed" if first.identifier else "unconfirmed"
+    visit_count, dwell_minutes = _compute_visits_and_span(
+        dets,
+        visit_separation=policy["visit_separation_minutes"],
+    )
+    prior_visits = historical_counts.get(key, 0) if identity_confidence == "confirmed" else 0
     timeline = [f"Frame {d.frame_id} ({d.zone} @ {d.timestamp}: {d.activity})" for d in dets]
 
     suspicious_reasons: List[str] = []
-    unusual_reasons: List[str] = []
+    unusual_indicators: Dict[str, str] = {}
     normal_reasons: List[str] = []
 
-    is_authorized = any("authorized" in d.raw_description.lower() for d in dets)
+    is_authorized = any(d.authorized for d in dets)
     is_delivery = first.object_type == "package" or any(
-        "delivery" in d.label.lower() or "dropped off" == d.activity for d in dets
+        "delivery" in d.label.lower() or d.activity == "dropped off" for d in dets
     )
 
     for d in dets:
         zone_lower = d.zone.lower()
-        is_night = _is_night(d.timestamp)
+        is_night = _is_night(d.timestamp, policy)
 
         if d.activity == "climbing":
             suspicious_reasons.append(f"climbing at {d.zone} ({d.timestamp})")
@@ -97,36 +115,51 @@ def _assess_single_entity(
             if is_night or "gate" in zone_lower or "restricted" in zone_lower:
                 suspicious_reasons.append(f"loitering near {d.zone} ({d.timestamp})")
             else:
-                unusual_reasons.append(f"daytime loitering at {d.zone} ({d.timestamp})")
+                unusual_indicators.setdefault(
+                    "day_loitering", f"daytime loitering at {d.zone} ({d.timestamp})"
+                )
         if "restricted" in zone_lower and d.object_type in ("person", "vehicle") and not is_authorized:
             suspicious_reasons.append(f"unauthorized entry in {d.zone} ({d.timestamp})")
-        if d.object_type == "vehicle" and d.activity == "idling" and is_night:
+        if d.object_type == "vehicle" and d.activity == "idling" and is_night and not is_authorized:
             suspicious_reasons.append(f"nighttime idling at {d.zone} ({d.timestamp})")
-        elif is_night and not is_authorized and not suspicious_reasons:
-            unusual_reasons.append(f"nighttime arrival at {d.zone} ({d.timestamp})")
+        elif is_night and not is_authorized and not is_delivery:
+            unusual_indicators.setdefault(
+                "night_arrival", f"nighttime arrival at {d.zone} ({d.timestamp})"
+            )
 
-    policy = load_skill_policy()
-    prolonged_dwell = policy["prolonged_dwell_minutes"]
-    repeat_threshold = policy["repeat_visit_threshold"]
+    if (
+        first.object_type == "vehicle"
+        and dwell_minutes >= policy["prolonged_dwell_minutes"]
+        and not is_authorized
+        and not is_delivery
+        and any(d.activity in ("parked", "idling", "spotted") for d in dets)
+    ):
+        unusual_indicators["prolonged_presence"] = (
+            f"prolonged estimated observation span (~{dwell_minutes} min)"
+        )
 
-    if first.object_type == "vehicle" and dwell_minutes >= prolonged_dwell:
-        if any(d.activity in ("parked", "idling", "spotted") for d in dets):
-            unusual_reasons.append(f"prolonged presence/parking (~{dwell_minutes} min across frames)")
-
-    if first.object_type == "vehicle" and visit_count >= repeat_threshold and not is_authorized:
-        unusual_reasons.append(f"repeated sightings ({visit_count} times in patrol)")
+    if (
+        first.object_type == "vehicle"
+        and visit_count >= policy["repeat_visit_threshold"]
+        and not is_authorized
+        and not is_delivery
+    ):
+        noun = "separate visits" if identity_confidence == "confirmed" else "repeated sightings"
+        unusual_indicators["repeated_visits"] = f"{noun} ({visit_count} across patrol)"
 
     if is_authorized:
-        normal_reasons.append("marked as authorized")
+        normal_reasons.append("entity explicitly marked authorized")
     elif is_delivery and not suspicious_reasons:
-        normal_reasons.append("expected daytime delivery activity")
-    elif prior_visits >= 2 and not suspicious_reasons and not unusual_reasons:
-        normal_reasons.append(f"consistent with {prior_visits} prior historical visit(s)")
+        normal_reasons.append("expected delivery activity")
+    elif prior_visits >= 2 and not suspicious_reasons and not unusual_indicators:
+        normal_reasons.append(f"established harmless visitor ({prior_visits} prior patrols)")
 
-    # Classification priority: SUSPICIOUS > NORMAL (if explicitly authorized) > UNUSUAL > NORMAL > UNKNOWN.
-    if suspicious_reasons or len(unusual_reasons) >= 2 and any(
-        d.activity in ("loitering", "idling") or _is_night(d.timestamp) for d in dets
-    ):
+    unusual_reasons = list(unusual_indicators.values())
+
+    # Require actual suspicious behaviour or >= 2 independent unusual categories (not just repeated weak signals).
+    if suspicious_reasons or (len(unusual_indicators) >= 2 and "night_arrival" in unusual_indicators and (
+        "prolonged_presence" in unusual_indicators or "repeated_visits" in unusual_indicators
+    )):
         classification = "SUSPICIOUS"
         reasons = suspicious_reasons + unusual_reasons
     elif is_authorized and not suspicious_reasons:
@@ -152,31 +185,58 @@ def _assess_single_entity(
         dwell_minutes=dwell_minutes,
         timeline=timeline,
         reasons=reasons,
+        sighting_count=sighting_count,
+        identity_confidence=identity_confidence,
     )
 
 
-def _estimate_dwell_minutes(dets: List[Detection]) -> int:
-    """Estimate span in minutes between first and last sighting of an entity."""
-    if len(dets) < 2:
-        return 0
-    minutes = [_to_minutes(d.timestamp) for d in dets]
-    return max(0, max(minutes) - min(minutes))
+def _compute_visits_and_span(
+    dets: List[Detection],
+    visit_separation: int,
+) -> Tuple[int, int]:
+    """Count separate visits and estimated observation span handling midnight rollover."""
+    valid_minutes: List[int] = []
+    for d in dets:
+        mins = _to_minutes(d.timestamp)
+        if mins is not None:
+            valid_minutes.append(mins)
+
+    if not valid_minutes:
+        return len(dets), 0
+
+    # Unwrap chronological midnight rollover (e.g. 23:50 -> 00:10 becomes 1430 -> 1450).
+    unwrapped: List[int] = [valid_minutes[0]]
+    day_offset = 0
+    for m in valid_minutes[1:]:
+        candidate = m + day_offset
+        if candidate < unwrapped[-1] - 60:
+            day_offset += 1440
+            candidate = m + day_offset
+        unwrapped.append(candidate)
+
+    span = max(0, unwrapped[-1] - unwrapped[0])
+
+    # Separate visits only when consecutive sightings are > visit_separation minutes apart.
+    visits = 1
+    for prev, curr in zip(unwrapped, unwrapped[1:]):
+        if abs(curr - prev) > visit_separation:
+            visits += 1
+
+    return visits, span
 
 
-def _to_minutes(timestamp: str) -> int:
-    """Convert 'HH:MM' to minutes since midnight."""
-    try:
-        hh, mm = timestamp.split(":")
-        return int(hh) * 60 + int(mm)
-    except (ValueError, IndexError):
-        return 0
+def _to_minutes(timestamp: str) -> Optional[int]:
+    """Convert valid 'HH:MM' to minutes since midnight; return None if invalid."""
+    if not _TIME_RE.match(timestamp.strip()):
+        return None
+    hh, mm = timestamp.strip().split(":")
+    return int(hh) * 60 + int(mm)
 
 
-def _is_night(timestamp: str) -> bool:
+def _is_night(timestamp: str, policy: Dict[str, int]) -> bool:
     """Return True for hours between night_start_hour and night_end_hour."""
-    policy = load_skill_policy()
-    try:
-        hour = int(timestamp.split(":")[0])
-        return hour >= policy["night_start_hour"] or hour < policy["night_end_hour"]
-    except (ValueError, IndexError):
+    mins = _to_minutes(timestamp)
+    if mins is None:
         return False
+    hour = mins // 60
+    return hour >= policy["night_start_hour"] or hour < policy["night_end_hour"]

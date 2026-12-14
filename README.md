@@ -1,13 +1,13 @@
 # Drone Security Analyst Agent
 
-A clean, beginner-friendly **LangGraph-based Agentic AI** prototype for the FlytBase Hiring Assignment.
-It processes simulated drone telemetry and video frame descriptions, tracks cross-frame context, raises verified security/safety alerts, indexes every frame in SQLite, and answers follow-up questions—100% offline with zero mandatory API keys.
+A clean, deterministic **LangGraph-based Agentic AI** prototype for the FlytBase Hiring Assignment.
+It processes **simulated textual video-frame descriptions** paired with drone telemetry, classifies entity behaviour (`NORMAL`, `UNKNOWN`, `UNUSUAL`, `SUSPICIOUS`), raises rule-based security and drone safety alerts, persists patrol history in SQLite, verifies alert evidence references, and answers evidence-grounded follow-up questions—100% offline with zero mandatory API keys.
 
-## LangGraph Workflow (`src/pipeline.py`)
+## Six-Node LangGraph Workflow (`src/pipeline.py`)
 
 ```text
 START
-  ├── (follow-up Q&A) ────────────────────────────────────▶ summary_and_qa ─▶ END
+  ├── (qa_only=True) ──────────────────────────────────────▶ summary_and_qa ─▶ END
   └── (patrol run) ─▶ frame_analysis
                          ─▶ context_analysis
                          ─▶ security_alert_detection
@@ -16,12 +16,17 @@ START
                                └── (no alerts)  ──────────────────────────▶ summary_and_qa ─▶ END
 ```
 
-1. **`frame_analysis`** (`src/analyzer.py`) — Extracts objects and per-clause activities from simulated text descriptions.
-2. **`context_analysis`** (`src/analyzer.py`) — Builds cross-frame counts and distinguishes confirmed plate/ID repeats from unconfirmed similar descriptions.
-3. **`security_alert_detection`** (`src/rules.py`) — Evaluates security & safety rules, attaching `frame_id` and supporting `evidence`.
-4. **`frame_indexing`** (`src/indexer.py`) — Stores frames and detections in SQLite for object, zone, and time-range queries (including overnight ranges).
-5. **`evidence_verification`** (`src/pipeline.py`) — Conditional node that matches each alert's `frame_id`, `timestamp`, and `evidence` description against the indexed SQLite frame. Sets `verified=True` when all three match, and preserves mismatched alerts with `verified=False`.
-6. **`summary_and_qa`** (`src/qa_engine.py`) — Generates a one-sentence summary and answers follow-up questions.
+1. **`frame_analysis`** (`src/analyzer.py`) — Clause-level extraction of vehicles, people, packages, animals, activities, license plates/IDs, and entity-specific authorization.
+2. **`context_analysis`** (`src/analyzer.py`, `src/behaviour.py`) — Cross-frame tracking, historical patrol lookups, midnight-safe observation span, separate-visit counting, and behaviour classification (`NORMAL`, `UNKNOWN`, `UNUSUAL`, `SUSPICIOUS`).
+3. **`security_alert_detection`** (`src/rules.py`) — Evaluates security and drone safety rules using behaviour context and skill thresholds, deduplicating repeated-vehicle and prolonged-presence alerts.
+4. **`frame_indexing`** (`src/indexer.py`) — Persists patrols, frames, and deduplicated detections in SQLite with foreign-key enforcement and indexes.
+5. **`evidence_verification`** (`src/pipeline.py`) — Conditional node that checks each alert's `patrol_id`, `frame_id`, `timestamp`, and `evidence` against SQLite. Sets `verified=True` (`Evidence Reference Verified`) or preserves mismatched alerts with `verified=False` and a failure reason.
+6. **`summary_and_qa`** (`src/qa_engine.py`) — Generates a one-sentence summary and answers follow-up questions grounded in SQLite records.
+
+## Skill System (`skills/`)
+- `skills/behaviour_intelligence.md` — Configures `prolonged_dwell_minutes`, `repeat_visit_threshold`, `visit_separation_minutes`, `night_start_hour`, and `night_end_hour`.
+- `skills/drone_safety.md` — Configures `low_battery_threshold_pct`.
+- `src/behaviour.py` (`load_skill_policy()`) parses these numeric parameters deterministically at runtime with safe fallbacks.
 
 ## Folder Structure
 
@@ -29,21 +34,25 @@ START
 Drone_Security_Agent/
 ├── app.py                # Streamlit dashboard (with cached patrol state)
 ├── requirements.txt      # streamlit, langgraph
-├── FEATURE_SPEC.md       # Short feature specification
+├── FEATURE_SPEC.md       # Feature specification
 ├── REPORT.md             # Assignment report
+├── skills/
+│   ├── behaviour_intelligence.md
+│   └── drone_safety.md
 ├── src/
-│   ├── models.py         # Typed dataclasses (Telemetry, VideoFrame, Detection, SecurityAlert)
+│   ├── models.py         # Typed dataclasses
 │   ├── simulator.py      # Built-in 24h patrol & intrusion scenarios
-│   ├── analyzer.py       # Object/activity extraction + cross-frame context
-│   ├── rules.py          # Security & drone safety rules with evidence
-│   ├── indexer.py        # SQLite frame-by-frame index
-│   ├── qa_engine.py      # One-sentence summary + follow-up Q&A
+│   ├── analyzer.py       # Clause-level entity/activity/auth extraction
+│   ├── behaviour.py      # Behaviour intelligence & skill policy loader
+│   ├── rules.py          # Security & drone safety rules
+│   ├── indexer.py        # Persistent patrol-aware SQLite index
+│   ├── qa_engine.py      # Grounded summary & follow-up Q&A
 │   └── pipeline.py       # 6-node LangGraph StateGraph agent
 └── tests/
     └── test_agent.py     # Unit & integration tests (unittest)
 ```
 
-## Quick Start (Local)
+## Setup & Run (Windows PowerShell)
 
 ```powershell
 cd D:\Drone_Security_Agent
@@ -56,3 +65,6 @@ python -m streamlit run app.py
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+## Optional OpenAI Integration
+The application works 100% offline without any API key. If `OPENAI_API_KEY` is set in the environment, `src/qa_engine.py` sends **only** the already-retrieved SQLite/report facts for the user's question to `gpt-4o-mini` to generate an explanation alongside the evidence-backed facts.

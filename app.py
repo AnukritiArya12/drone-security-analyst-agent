@@ -99,7 +99,8 @@ def main() -> None:
                 if not is_valid_timestamp(c_time):
                     st.sidebar.error("Enter a valid 24-hour time (HH:MM, e.g. 23:30).")
                 elif c_desc.strip():
-                    next_id = len(base_frames) + len(st.session_state.custom_frames) + 1
+                    existing_frames = base_frames + st.session_state.custom_frames
+                    next_id = max((f.frame_id for f in existing_frames), default=0) + 1
                     st.session_state.custom_frames.append(
                         VideoFrame(
                             frame_id=next_id,
@@ -118,7 +119,7 @@ def main() -> None:
     report = st.session_state.cached_report
 
     # --- Top Summary & KPIs ---
-    st.info(f"**Patrol Summary:** {report.summary}")
+    st.info(f"**Patrol Summary (`{report.patrol_id}`):** {report.summary}")
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Frames Processed", report.frames_processed)
@@ -145,7 +146,7 @@ def main() -> None:
         _render_logs_tab(report)
 
     with tab_index:
-        _render_index_tab(agent)
+        _render_index_tab(agent, report.patrol_id)
 
     with tab_qa:
         _render_qa_tab(agent)
@@ -164,15 +165,17 @@ def _render_alerts_tab(report) -> None:
         badge = {"HIGH": "🔴 HIGH", "MEDIUM": "🟠 MEDIUM", "LOW": "🟡 LOW"}.get(
             alert.severity, alert.severity
         )
-        verified_tag = "✅ Verified" if alert.verified else "⚠️ Unverified"
+        verified_tag = "🔗 Evidence Reference Verified" if alert.verified else "⚠️ Evidence Reference Unverified"
         with st.container(border=True):
             st.markdown(
                 f"**{badge} — {alert.rule_name}** "
-                f"(`Frame #{alert.frame_id}` | `{alert.timestamp}` @ `{alert.zone}` | {verified_tag})"
+                f"(`{alert.patrol_id}` | `Frame #{alert.frame_id}` | `{alert.timestamp}` @ `{alert.zone}` | {verified_tag})"
             )
             st.write(alert.message)
             if alert.evidence:
                 st.caption(f"Evidence: {alert.evidence}")
+            if alert.verification_reason:
+                st.caption(alert.verification_reason)
             st.caption(f"Recommended action: {alert.recommendation}")
 
 
@@ -207,7 +210,11 @@ def _render_logs_tab(report) -> None:
                     "NORMAL": "🟢 NORMAL",
                 }.get(b.classification, b.classification)
                 with st.container(border=True):
-                    st.markdown(f"**{b.label}** — {badge} (`visits={b.visit_count}`, `dwell={b.dwell_minutes}m`)")
+                    st.markdown(
+                        f"**{b.label}** — {badge} "
+                        f"(`visits={b.visit_count}`, `sightings={b.sighting_count}`, "
+                        f"`est. span={b.dwell_minutes}m`, `id={b.identity_confidence}`)"
+                    )
                     st.caption("Reasons: " + "; ".join(b.reasons))
                     st.caption("Timeline: " + " → ".join(b.timeline))
         else:
@@ -221,9 +228,9 @@ def _render_logs_tab(report) -> None:
             st.write("No repeated entity patterns detected yet.")
 
 
-def _render_index_tab(agent: DroneSecurityAgent) -> None:
+def _render_index_tab(agent: DroneSecurityAgent, current_patrol_id: str) -> None:
     st.subheader("Query the Frame-by-Frame SQLite Index")
-    c1, c2, c3, c4 = st.columns([3, 2, 1, 1])
+    c1, c2, c3, c4, c5 = st.columns([3, 2, 1, 1, 2])
     keyword = c1.text_input(
         "Search by object or query",
         placeholder="e.g. truck, Ford F150, person, or 'show all truck events'",
@@ -234,7 +241,14 @@ def _render_index_tab(agent: DroneSecurityAgent) -> None:
     )
     start_time = c3.text_input("From (HH:MM)", value="00:00")
     end_time = c4.text_input("To (HH:MM)", value="23:59")
+    scope = c5.selectbox("Patrol Scope", ["Current Patrol", "All Historical Patrols"])
     alerts_only = st.checkbox("Show only frames with alerts")
+
+    if (start_time.strip() and not is_valid_timestamp(start_time)) or (
+        end_time.strip() and not is_valid_timestamp(end_time)
+    ):
+        st.error("Invalid time filter. Please use 24-hour HH:MM format (e.g. 00:00 to 23:59).")
+        return
 
     results = agent.indexer.search(
         keyword=keyword,
@@ -242,12 +256,14 @@ def _render_index_tab(agent: DroneSecurityAgent) -> None:
         start_time=start_time.strip() or None,
         end_time=end_time.strip() or None,
         alerts_only=alerts_only,
+        patrol_id=current_patrol_id if scope == "Current Patrol" else None,
     )
 
     st.caption(f"Showing {len(results)} matching frame(s)")
     if results:
         idx_rows = [
             {
+                "Patrol": r["patrol_id"],
                 "Frame": r["frame_id"],
                 "Time": r["timestamp"],
                 "Zone": r["zone"],
@@ -312,6 +328,7 @@ def _render_architecture_tab(report) -> None:
         st.info(
             f"**Active Agent Skills (`skills/`):** {', '.join(skills)} | "
             f"Thresholds: `dwell={policy['prolonged_dwell_minutes']}m`, "
+            f"`visit_sep={policy['visit_separation_minutes']}m`, "
             f"`repeats={policy['repeat_visit_threshold']}`, "
             f"`low_battery={policy['low_battery_threshold_pct']}%`"
         )

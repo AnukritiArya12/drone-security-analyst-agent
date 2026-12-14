@@ -1,7 +1,6 @@
 """LangGraph-based Drone Security Analyst Agent.
 
-Converts the sequential pipeline into one simple, readable LangGraph StateGraph
-with 6 nodes and conditional routing:
+Preserves the 6-node LangGraph StateGraph with conditional routing:
 
     START
       ├── (qa_only=True) ──────────────────────────────────▶ summary_and_qa ─▶ END
@@ -29,6 +28,7 @@ from src.rules import evaluate_rules
 class AgentState(TypedDict, total=False):
     """Shared state passed between LangGraph nodes."""
 
+    patrol_id: str
     scenario_name: str
     frames: List[VideoFrame]
     detections: List[Detection]
@@ -51,6 +51,7 @@ class DroneSecurityAgent:
         self.analyzer = FrameAnalyzer()
         self.indexer = FrameIndexer(db_path=db_path)
         self.last_report: Optional[PatrolReport] = None
+        self._patrol_counter = 0
         self.graph = self._build_graph()
 
     def _build_graph(self):
@@ -103,7 +104,7 @@ class DroneSecurityAgent:
     # --- LangGraph Nodes ---
 
     def _node_frame_analysis(self, state: AgentState) -> AgentState:
-        """Node 1: Extract objects and activities from each simulated frame."""
+        """Node 1: Extract objects, activities, identifiers, and authorization per clause."""
         detections: List[Detection] = []
         for frame in state.get("frames", []):
             detections.extend(self.analyzer.analyze(frame))
@@ -111,10 +112,14 @@ class DroneSecurityAgent:
         return {"detections": detections, "execution_trace": trace}
 
     def _node_context_analysis(self, state: AgentState) -> AgentState:
-        """Node 2: Build cross-frame counts, timelines, and behaviour intelligence assessments."""
+        """Node 2: Build cross-frame context, historical lookups, and behaviour classifications."""
+        patrol_id = state.get("patrol_id", "patrol-1")
         detections = state.get("detections", [])
         counts, timeline, notes = self.analyzer.build_context(detections)
-        assessments = assess_behaviours(detections)
+        historical_counts = self.indexer.get_historical_confirmed_counts(
+            exclude_patrol_id=patrol_id
+        )
+        assessments = assess_behaviours(detections, historical_counts=historical_counts)
         trace = [*state.get("execution_trace", []), "context_analysis"]
         return {
             "entity_counts": counts,
@@ -125,7 +130,8 @@ class DroneSecurityAgent:
         }
 
     def _node_security_alert_detection(self, state: AgentState) -> AgentState:
-        """Node 3: Evaluate security and safety rules using frames and cross-frame context."""
+        """Node 3: Evaluate security and safety rules using frames and behaviour context."""
+        patrol_id = state.get("patrol_id", "patrol-1")
         detections = state.get("detections", [])
         counts = state.get("entity_counts", Counter())
         timeline = state.get("entity_timeline", {})
@@ -145,6 +151,7 @@ class DroneSecurityAgent:
                     alerted_repeat_keys=alerted_repeat_keys,
                     behaviours_by_key=behaviours_by_key,
                     alerted_parking_keys=alerted_parking_keys,
+                    patrol_id=patrol_id,
                 )
             )
 
@@ -152,33 +159,55 @@ class DroneSecurityAgent:
         return {"alerts": alerts, "execution_trace": trace}
 
     def _node_frame_indexing(self, state: AgentState) -> AgentState:
-        """Node 4: Persist frames, detections, and alert counts into SQLite."""
-        self.indexer.clear()
+        """Node 4: Persist patrol, frames, and detections into SQLite without wiping history."""
+        patrol_id = state.get("patrol_id", "patrol-1")
+        scenario_name = state.get("scenario_name", "Custom Patrol")
+        self.indexer.register_patrol(patrol_id, scenario_name)
+
         detections = state.get("detections", [])
         alerts = state.get("alerts", [])
 
         for frame in state.get("frames", []):
             frame_dets = [d for d in detections if d.frame_id == frame.frame_id]
             frame_alerts = [a for a in alerts if a.frame_id == frame.frame_id]
-            self.indexer.index_frame(frame, frame_dets, frame_alerts)
+            self.indexer.index_frame(frame, frame_dets, frame_alerts, patrol_id=patrol_id)
 
         trace = [*state.get("execution_trace", []), "frame_indexing"]
         return {"execution_trace": trace}
 
     def _node_evidence_verification(self, state: AgentState) -> AgentState:
-        """Node 5: Verify alert frame_id, timestamp, and evidence against SQLite; preserve all alerts."""
+        """Node 5: Verify alert references against the patrol's indexed SQLite frames."""
+        patrol_id = state.get("patrol_id", "patrol-1")
         checked_alerts: List[SecurityAlert] = []
+
         for alert in state.get("alerts", []):
-            indexed_frame = self.indexer.get_frame_by_id(alert.frame_id)
-            if indexed_frame is not None:
-                timestamp_matches = indexed_frame["timestamp"] == alert.timestamp
-                evidence_matches = (
-                    bool(alert.evidence.strip())
-                    and indexed_frame["description"] in alert.evidence
-                )
-                alert.verified = timestamp_matches and evidence_matches
-            else:
+            target_patrol = alert.patrol_id or patrol_id
+            indexed_frame = self.indexer.get_frame_by_id(
+                alert.frame_id,
+                patrol_id=target_patrol,
+            )
+            if indexed_frame is None:
                 alert.verified = False
+                alert.verification_reason = (
+                    f"Evidence Reference Unverified: Frame #{alert.frame_id} not found in {target_patrol}."
+                )
+            elif indexed_frame["timestamp"] != alert.timestamp:
+                alert.verified = False
+                alert.verification_reason = (
+                    f"Evidence Reference Unverified: timestamp mismatch "
+                    f"(alert={alert.timestamp}, indexed={indexed_frame['timestamp']})."
+                )
+            elif not alert.evidence.strip() or indexed_frame["description"] not in alert.evidence:
+                alert.verified = False
+                alert.verification_reason = (
+                    "Evidence Reference Unverified: alert evidence does not match indexed frame description."
+                )
+            else:
+                alert.verified = True
+                alert.verification_reason = (
+                    f"Evidence Reference Verified: matches {target_patrol} Frame #{alert.frame_id} "
+                    f"({alert.timestamp}); does not independently confirm threat."
+                )
             checked_alerts.append(alert)
 
         trace = [*state.get("execution_trace", []), "evidence_verification"]
@@ -194,6 +223,7 @@ class DroneSecurityAgent:
             report = PatrolReport(
                 scenario_name=state.get("scenario_name", "Custom Patrol"),
                 frames_processed=len(state.get("frames", [])),
+                patrol_id=state.get("patrol_id", "patrol-1"),
                 detections=state.get("detections", []),
                 alerts=state.get("alerts", []),
                 context_notes=state.get("context_notes", []),
@@ -213,10 +243,16 @@ class DroneSecurityAgent:
         self,
         frames: List[VideoFrame],
         scenario_name: str = "Custom Patrol",
+        patrol_id: Optional[str] = None,
     ) -> PatrolReport:
         """Run the LangGraph patrol workflow over an ordered list of VideoFrames."""
+        if patrol_id is None:
+            self._patrol_counter += 1
+            patrol_id = f"patrol-{self._patrol_counter}"
+
         result = self.graph.invoke(
             {
+                "patrol_id": patrol_id,
                 "scenario_name": scenario_name,
                 "frames": frames,
                 "qa_only": False,
