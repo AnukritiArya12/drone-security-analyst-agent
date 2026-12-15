@@ -17,12 +17,12 @@ from typing import Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from src.analyzer import FrameAnalyzer
-from src.behaviour import assess_behaviours
-from src.indexer import FrameIndexer, is_valid_timestamp
-from src.models import BehaviourAssessment, Detection, PatrolReport, SecurityAlert, VideoFrame
-from src.qa_engine import answer_question, generate_one_sentence_summary
-from src.rules import evaluate_rules
+from src.agent.analyzer import FrameAnalyzer
+from src.agent.behaviour import assess_behaviours
+from src.agent.rules import evaluate_rules
+from src.core.models import BehaviourAssessment, Detection, PatrolReport, SecurityAlert, VideoFrame
+from src.storage.indexer import FrameIndexer, is_valid_timestamp
+from src.storage.qa_engine import answer_question, generate_one_sentence_summary
 
 
 class AgentState(TypedDict, total=False):

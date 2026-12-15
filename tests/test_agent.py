@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from src.behaviour import NODE_SKILL_MAP, load_skill_metadata, load_skill_policy
-from src.models import SecurityAlert, Telemetry, VideoFrame
-from src.pipeline import DroneSecurityAgent
-from src.simulator import get_scenarios
+from src.agent.behaviour import NODE_SKILL_MAP, load_skill_metadata, load_skill_policy
+from src.agent.pipeline import DroneSecurityAgent
+from src.core.models import SecurityAlert, Telemetry, VideoFrame
+from src.core.simulator import get_scenarios
 
 
 class TestDroneSecurityAgent(unittest.TestCase):
@@ -174,7 +174,7 @@ class TestDroneSecurityAgent(unittest.TestCase):
 
     def test_editing_behaviour_skill_changes_classification_and_alerts(self) -> None:
         """Verify score cut-offs and zone vocabulary are really read from the skill file."""
-        skill_path = Path(__file__).resolve().parent.parent / "skills" / "behaviour_intelligence.md"
+        skill_path = Path(__file__).resolve().parent.parent / "skills" / "behaviour-intelligence" / "SKILL.md"
         original = skill_path.read_text(encoding="utf-8")
         camry_frames = [
             VideoFrame(1, "Black Toyota Camry plate CAM-111 parked at garage", Telemetry("08:00", "garage", 12.0, 88)),
@@ -205,7 +205,7 @@ class TestDroneSecurityAgent(unittest.TestCase):
 
     def test_midnight_qa_follows_skill_night_hours(self) -> None:
         """Verify 'midnight' Q&A uses night_start_hour/night_end_hour from the skill file."""
-        skill_path = Path(__file__).resolve().parent.parent / "skills" / "behaviour_intelligence.md"
+        skill_path = Path(__file__).resolve().parent.parent / "skills" / "behaviour-intelligence" / "SKILL.md"
         original = skill_path.read_text(encoding="utf-8")
         agent = DroneSecurityAgent()
         agent.process_patrol([VideoFrame(1, "Person loitering at main gate", Telemetry("05:30", "main gate", 10.0, 95))])
@@ -260,7 +260,7 @@ class TestDroneSecurityAgent(unittest.TestCase):
         )
 
         # Temporarily change skills/drone_safety.md threshold from 20 -> 30 and verify rule adapts.
-        skill_path = Path(__file__).resolve().parent.parent / "skills" / "drone_safety.md"
+        skill_path = Path(__file__).resolve().parent.parent / "skills" / "drone-safety-rtd" / "SKILL.md"
         original = skill_path.read_text(encoding="utf-8")
         try:
             skill_path.write_text(original.replace("`low_battery_threshold_pct`: 20", "`low_battery_threshold_pct`: 30"), encoding="utf-8")
@@ -302,7 +302,7 @@ class TestDroneSecurityAgent(unittest.TestCase):
     def test_sqlite_upsert_preserves_history_and_legacy_migration(self) -> None:
         """Verify ON CONFLICT DO UPDATE avoids cascade deletes and legacy detections migrate."""
         import sqlite3
-        from src.indexer import FrameIndexer
+        from src.storage.indexer import FrameIndexer
 
         self.agent.process_patrol(
             [VideoFrame(1, "Blue Ford F150 spotted at garage", Telemetry("12:00", "garage", 12.0, 90))],

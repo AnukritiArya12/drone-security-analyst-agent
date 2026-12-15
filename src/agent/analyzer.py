@@ -9,7 +9,7 @@ import re
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
-from src.models import Detection, VideoFrame
+from src.core.models import Detection, VideoFrame
 
 _COLORS = (
     "blue", "red", "white", "black", "silver", "grey", "gray", "green", "yellow"

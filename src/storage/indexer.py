@@ -10,8 +10,8 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from src.behaviour import load_skill_policy
-from src.models import Detection, SecurityAlert, VideoFrame
+from src.agent.behaviour import load_skill_policy
+from src.core.models import Detection, SecurityAlert, VideoFrame
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 

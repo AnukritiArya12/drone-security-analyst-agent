@@ -8,11 +8,11 @@ from pathlib import Path
 
 import streamlit as st
 
-from src.behaviour import NODE_SKILL_MAP, list_loaded_skills, load_skill_metadata, load_skill_policy
-from src.indexer import is_valid_timestamp
-from src.models import Telemetry, VideoFrame
-from src.pipeline import DroneSecurityAgent
-from src.simulator import get_scenarios
+from src.agent.behaviour import NODE_SKILL_MAP, list_loaded_skills, load_skill_metadata, load_skill_policy
+from src.agent.pipeline import DroneSecurityAgent
+from src.core.models import Telemetry, VideoFrame
+from src.core.simulator import get_scenarios
+from src.storage.indexer import is_valid_timestamp
 
 _DB_PATH = str(Path(__file__).resolve().parent / "patrols.db")
 

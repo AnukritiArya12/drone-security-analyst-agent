@@ -14,10 +14,10 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from src.analyzer import build_entity_key
-from src.models import BehaviourAssessment, Detection
+from src.agent.analyzer import build_entity_key
+from src.core.models import BehaviourAssessment, Detection
 
-_SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+_SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
 _DEFAULT_POLICY: Dict[str, int] = {
     "prolonged_dwell_minutes": 120,
     "repeat_visit_threshold": 2,
@@ -40,13 +40,19 @@ _DEFAULT_ZONE_POLICY: Dict[str, List[str]] = {
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
-def load_skill_policy() -> Dict[str, int]:
-    """Read numeric policy thresholds from skills/*.md with safe defaults."""
-    policy = dict(_DEFAULT_POLICY)
+def _iter_skill_files() -> List[Path]:
+    """Return sorted SKILL.md files under skills/<name>/ (plus any top-level *.md)."""
     if not _SKILLS_DIR.exists():
-        return policy
+        return []
+    nested = sorted(_SKILLS_DIR.glob("*/SKILL.md"))
+    top_level = sorted(_SKILLS_DIR.glob("*.md"))
+    return nested + top_level
 
-    for md_file in _SKILLS_DIR.glob("*.md"):
+
+def load_skill_policy() -> Dict[str, int]:
+    """Read numeric policy thresholds from skills/*/SKILL.md with safe defaults."""
+    policy = dict(_DEFAULT_POLICY)
+    for md_file in _iter_skill_files():
         try:
             text = md_file.read_text(encoding="utf-8")
         except OSError:
@@ -60,16 +66,13 @@ def load_skill_policy() -> Dict[str, int]:
 
 
 def load_zone_policy() -> Dict[str, List[str]]:
-    """Read comma-separated zone keyword lists from skills/*.md with safe defaults.
+    """Read comma-separated zone keyword lists from skills/*/SKILL.md with safe defaults.
 
     Format inside a skill file (one line per key, plain words, no backticks around values):
         - `loitering_sensitive_zones`: gate, restricted
     """
     zones = {k: list(v) for k, v in _DEFAULT_ZONE_POLICY.items()}
-    if not _SKILLS_DIR.exists():
-        return zones
-
-    for md_file in _SKILLS_DIR.glob("*.md"):
+    for md_file in _iter_skill_files():
         try:
             text = md_file.read_text(encoding="utf-8")
         except OSError:
@@ -85,10 +88,11 @@ def load_zone_policy() -> Dict[str, List[str]]:
 
 
 def list_loaded_skills() -> List[str]:
-    """Return names of active skill files in skills/."""
-    if not _SKILLS_DIR.exists():
-        return []
-    return sorted(p.name for p in _SKILLS_DIR.glob("*.md"))
+    """Return relative paths of active skill files in skills/."""
+    return [
+        f"{p.parent.name}/{p.name}" if p.name == "SKILL.md" else p.name
+        for p in _iter_skill_files()
+    ]
 
 
 NODE_SKILL_MAP: Dict[str, List[str]] = {
@@ -102,12 +106,9 @@ NODE_SKILL_MAP: Dict[str, List[str]] = {
 
 
 def load_skill_metadata() -> Dict[str, Dict[str, str]]:
-    """Parse YAML frontmatter (name, description) from each file in skills/."""
+    """Parse YAML frontmatter (name, description) from each SKILL.md in skills/."""
     metadata: Dict[str, Dict[str, str]] = {}
-    if not _SKILLS_DIR.exists():
-        return metadata
-
-    for md_file in sorted(_SKILLS_DIR.glob("*.md")):
+    for md_file in _iter_skill_files():
         try:
             text = md_file.read_text(encoding="utf-8")
         except OSError:
@@ -118,9 +119,10 @@ def load_skill_metadata() -> Dict[str, Dict[str, str]]:
         block = fm_match.group(1)
         name_m = re.search(r"^name:\s*(.+)$", block, re.MULTILINE)
         desc_m = re.search(r"^description:\s*(.+)$", block, re.MULTILINE)
-        skill_name = name_m.group(1).strip() if name_m else md_file.stem
+        skill_name = name_m.group(1).strip() if name_m else md_file.parent.name
+        rel_file = f"{md_file.parent.name}/{md_file.name}" if md_file.name == "SKILL.md" else md_file.name
         metadata[skill_name] = {
-            "file": md_file.name,
+            "file": rel_file,
             "description": desc_m.group(1).strip() if desc_m else "",
         }
     return metadata

@@ -8,7 +8,7 @@ can be tested deterministically and interactively.
 
 from typing import Dict, List
 
-from src.models import Telemetry, VideoFrame
+from src.core.models import Telemetry, VideoFrame
 
 
 def get_scenarios() -> Dict[str, List[VideoFrame]]:

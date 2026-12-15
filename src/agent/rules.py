@@ -7,9 +7,9 @@ alerts with supporting frame evidence.
 
 from typing import Counter, Dict, List, Optional, Set
 
-from src.analyzer import build_entity_key
-from src.behaviour import load_skill_policy, load_zone_policy
-from src.models import BehaviourAssessment, Detection, SecurityAlert, VideoFrame
+from src.agent.analyzer import build_entity_key
+from src.agent.behaviour import load_skill_policy, load_zone_policy
+from src.core.models import BehaviourAssessment, Detection, SecurityAlert, VideoFrame
 
 
 def evaluate_rules(
