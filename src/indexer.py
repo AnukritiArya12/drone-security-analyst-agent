@@ -10,6 +10,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from src.behaviour import load_skill_policy
 from src.models import Detection, SecurityAlert, VideoFrame
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -352,10 +353,14 @@ class FrameIndexer:
 
         results = [dict(r) for r in rows]
         if night_only:
+            policy = load_skill_policy()  # night hours come from skills/behaviour_intelligence.md
             results = [
                 r for r in results
                 if is_valid_timestamp(r["timestamp"])
-                and (int(r["timestamp"].split(":")[0]) >= 22 or int(r["timestamp"].split(":")[0]) < 5)
+                and (
+                    int(r["timestamp"].split(":")[0]) >= policy["night_start_hour"]
+                    or int(r["timestamp"].split(":")[0]) < policy["night_end_hour"]
+                )
             ]
         return results
 

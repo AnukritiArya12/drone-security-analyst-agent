@@ -24,9 +24,9 @@ START
 6. **`summary_and_qa`** (`src/qa_engine.py`) — Generates a one-sentence summary and answers follow-up questions grounded in SQLite records.
 
 ## Skill System (`skills/`)
-- `skills/behaviour_intelligence.md` — Configures `prolonged_dwell_minutes`, `repeat_visit_threshold`, `visit_separation_minutes`, `night_start_hour`, and `night_end_hour`.
+- `skills/behaviour_intelligence.md` — The decision policy: signal catalogue, risk-score points (`points_*`), class cut-offs (`unusual_min_score`, `suspicious_min_score`), zone vocabulary, plus `prolonged_dwell_minutes`, `repeat_visit_threshold`, `visit_separation_minutes`, `night_start_hour`, `night_end_hour`. Edit a value and the next patrol classifies differently, with no code change.
 - `skills/drone_safety.md` — Configures `low_battery_threshold_pct`.
-- `src/behaviour.py` (`load_skill_policy()`) parses these numeric parameters deterministically at runtime with safe fallbacks.
+- `src/behaviour.py` (`load_skill_policy()`, `load_zone_policy()`) parses these numbers and zone word lists deterministically at runtime with safe fallbacks.
 
 ## Folder Structure
 

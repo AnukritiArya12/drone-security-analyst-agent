@@ -8,7 +8,7 @@ alerts with supporting frame evidence.
 from typing import Counter, Dict, List, Optional, Set
 
 from src.analyzer import build_entity_key
-from src.behaviour import load_skill_policy
+from src.behaviour import load_skill_policy, load_zone_policy
 from src.models import BehaviourAssessment, Detection, SecurityAlert, VideoFrame
 
 
@@ -25,6 +25,7 @@ def evaluate_rules(
     """Run all security and safety rules against a single frame."""
     alerts: List[SecurityAlert] = []
     policy = load_skill_policy()
+    zone_policy = load_zone_policy()
     hour = _parse_hour(frame.telemetry.timestamp)
     is_night = (
         hour >= policy["night_start_hour"] or hour < policy["night_end_hour"]
@@ -32,6 +33,8 @@ def evaluate_rules(
         else False
     )
     zone_lower = frame.telemetry.zone.lower()
+    in_sensitive_zone = any(k in zone_lower for k in zone_policy["loitering_sensitive_zones"])
+    in_restricted_zone = any(k in zone_lower for k in zone_policy["restricted_zones"])
     base_evidence = (
         f"Frame #{frame.frame_id} ({frame.telemetry.timestamp}, {frame.telemetry.zone}, "
         f"alt={frame.telemetry.altitude_m}m, bat={frame.telemetry.battery_pct}%): "
@@ -53,7 +56,7 @@ def evaluate_rules(
 
         # Rule 1: Person loitering (HIGH at night or at an entry gate/restricted zone).
         if det.object_type == "person" and det.activity == "loitering" and not is_authorized:
-            severity = "HIGH" if (is_night or "gate" in zone_lower or "restricted" in zone_lower) else "MEDIUM"
+            severity = "HIGH" if (is_night or in_sensitive_zone) else "MEDIUM"
             alerts.append(
                 SecurityAlert(
                     frame_id=frame.frame_id,
@@ -101,7 +104,7 @@ def evaluate_rules(
             )
 
         # Rule 4: Restricted zone activity (skipped for explicitly authorized entity).
-        if "restricted" in zone_lower and det.object_type in ("person", "vehicle") and not is_authorized:
+        if in_restricted_zone and det.object_type in ("person", "vehicle") and not is_authorized:
             alerts.append(
                 SecurityAlert(
                     frame_id=frame.frame_id,

@@ -10,6 +10,7 @@ import os
 import re
 from typing import List, Optional
 
+from src.behaviour import load_skill_policy
 from src.indexer import FrameIndexer, is_valid_timestamp
 from src.models import PatrolReport
 
@@ -138,7 +139,7 @@ def _retrieve_grounded_facts(
             return "No entity behaviour assessments are available for this patrol."
         lines = [
             f"- **{b.label}** -> `{b.classification}` ({'; '.join(b.reasons)}; "
-            f"visits={b.visit_count}, sightings={b.sighting_count}, span={b.dwell_minutes}m)"
+            f"risk={b.risk_score}, visits={b.visit_count}, sightings={b.sighting_count}, span={b.dwell_minutes}m)"
             for b in report.behaviour_assessments
         ]
         return "Behaviour classifications:\n" + "\n".join(lines)
@@ -193,11 +194,12 @@ def _retrieve_grounded_facts(
 
 
 def _is_night_timestamp(timestamp: str) -> bool:
-    """Return True for HH:MM timestamps between 22:00 and 04:59."""
+    """Return True for HH:MM timestamps inside the skill-configured night hours."""
     if not is_valid_timestamp(timestamp):
         return False
+    policy = load_skill_policy()
     hour = int(timestamp.split(":")[0])
-    return hour >= 22 or hour < 5
+    return hour >= policy["night_start_hour"] or hour < policy["night_end_hour"]
 
 
 def _unique_labels(report: PatrolReport) -> List[str]:

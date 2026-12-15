@@ -75,6 +75,7 @@ class BehaviourAssessment:
     reasons: List[str] = field(default_factory=list)
     sighting_count: int = 1
     identity_confidence: str = "unconfirmed"  # "confirmed" or "unconfirmed"
+    risk_score: int = 0   # Sum of skill-configured signal points (see skills/behaviour_intelligence.md)
 
 
 @dataclass

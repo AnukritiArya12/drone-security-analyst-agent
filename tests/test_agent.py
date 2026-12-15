@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from src.behaviour import load_skill_policy
+from src.behaviour import NODE_SKILL_MAP, load_skill_metadata, load_skill_policy
 from src.models import SecurityAlert, Telemetry, VideoFrame
 from src.pipeline import DroneSecurityAgent
 from src.simulator import get_scenarios
@@ -139,6 +139,83 @@ class TestDroneSecurityAgent(unittest.TestCase):
         self.assertEqual(len(person_assessments), 2)
         vehicle_assessment = next(b for b in report.behaviour_assessments if b.object_type == "vehicle")
         self.assertEqual(vehicle_assessment.identity_confidence, "unconfirmed")
+
+    # --- Skill-Driven Risk Score Tests (skills/behaviour_intelligence.md is live policy) ---
+
+    def test_risk_scores_match_documented_examples(self) -> None:
+        """Verify the scores/classes documented in skills/behaviour_intelligence.md section 8."""
+        def assess(frames):
+            return DroneSecurityAgent().process_patrol(frames).behaviour_assessments[0]
+
+        night_gate = assess([VideoFrame(1, "Person loitering at main gate", Telemetry("00:01", "main gate", 10.0, 95))])
+        self.assertEqual((night_gate.classification, night_gate.risk_score), ("SUSPICIOUS", 5))
+
+        night_visitor = assess([VideoFrame(1, "Green Subaru SUV spotted at driveway", Telemetry("23:15", "driveway", 12.0, 90))])
+        self.assertEqual((night_visitor.classification, night_visitor.risk_score), ("UNUSUAL", 3))
+
+        day_loiter = assess([VideoFrame(1, "Person loitering near the backyard shed", Telemetry("14:00", "backyard", 12.0, 80))])
+        self.assertEqual((day_loiter.classification, day_loiter.risk_score), ("UNUSUAL", 2))
+
+        day_camry = assess([
+            VideoFrame(1, "Black Toyota Camry plate CAM-111 parked at garage", Telemetry("08:00", "garage", 12.0, 88)),
+            VideoFrame(2, "Black Toyota Camry plate CAM-111 parked at garage", Telemetry("11:30", "garage", 12.0, 85)),
+        ])
+        self.assertEqual((day_camry.classification, day_camry.risk_score), ("UNUSUAL", 4))
+
+        # Weak signals stack: night_arrival + prolonged_presence + repeated_visits -> SUSPICIOUS.
+        night_camry = assess([
+            VideoFrame(1, "Black Toyota Camry plate CAM-111 parked at garage", Telemetry("23:00", "garage", 12.0, 88)),
+            VideoFrame(2, "Black Toyota Camry plate CAM-111 parked at garage", Telemetry("02:30", "garage", 12.0, 85)),
+        ])
+        self.assertEqual((night_camry.classification, night_camry.risk_score), ("SUSPICIOUS", 7))
+
+        authorized = assess([VideoFrame(1, "Authorized person walking in restricted warehouse", Telemetry("14:00", "restricted warehouse", 12.0, 80))])
+        self.assertEqual((authorized.classification, authorized.risk_score), ("NORMAL", 0))
+
+    def test_editing_behaviour_skill_changes_classification_and_alerts(self) -> None:
+        """Verify score cut-offs and zone vocabulary are really read from the skill file."""
+        skill_path = Path(__file__).resolve().parent.parent / "skills" / "behaviour_intelligence.md"
+        original = skill_path.read_text(encoding="utf-8")
+        camry_frames = [
+            VideoFrame(1, "Black Toyota Camry plate CAM-111 parked at garage", Telemetry("08:00", "garage", 12.0, 88)),
+            VideoFrame(2, "Black Toyota Camry plate CAM-111 parked at garage", Telemetry("11:30", "garage", 12.0, 85)),
+        ]
+        garage_loiter = [VideoFrame(1, "Person loitering near the car", Telemetry("14:00", "garage", 12.0, 80))]
+
+        self.assertEqual(DroneSecurityAgent().process_patrol(camry_frames).behaviour_assessments[0].classification, "UNUSUAL")
+        self.assertEqual(DroneSecurityAgent().process_patrol(garage_loiter).alerts[0].severity, "MEDIUM")
+        try:
+            edited = original.replace("`suspicious_min_score`: 5", "`suspicious_min_score`: 4")
+            edited = edited.replace(
+                "`loitering_sensitive_zones`: gate, restricted",
+                "`loitering_sensitive_zones`: gate, restricted, garage",
+            )
+            skill_path.write_text(edited, encoding="utf-8")
+            self.assertEqual(load_skill_policy()["suspicious_min_score"], 4)
+            self.assertEqual(
+                DroneSecurityAgent().process_patrol(camry_frames).behaviour_assessments[0].classification,
+                "SUSPICIOUS",
+            )
+            rep = DroneSecurityAgent().process_patrol(garage_loiter)
+            self.assertEqual(rep.alerts[0].severity, "HIGH")
+            self.assertEqual(rep.behaviour_assessments[0].classification, "SUSPICIOUS")
+        finally:
+            skill_path.write_text(original, encoding="utf-8")
+
+
+    def test_midnight_qa_follows_skill_night_hours(self) -> None:
+        """Verify 'midnight' Q&A uses night_start_hour/night_end_hour from the skill file."""
+        skill_path = Path(__file__).resolve().parent.parent / "skills" / "behaviour_intelligence.md"
+        original = skill_path.read_text(encoding="utf-8")
+        agent = DroneSecurityAgent()
+        agent.process_patrol([VideoFrame(1, "Person loitering at main gate", Telemetry("05:30", "main gate", 10.0, 95))])
+        # 05:30 is outside the default night window (22-05), so the loitering alert is not a night alert.
+        self.assertIn("No nighttime or midnight alerts", agent.ask("Were there any midnight alerts?"))
+        try:
+            skill_path.write_text(original.replace("`night_end_hour`: 5", "`night_end_hour`: 6"), encoding="utf-8")
+            self.assertIn("05:30", agent.ask("Were there any midnight alerts?"))
+        finally:
+            skill_path.write_text(original, encoding="utf-8")
 
     # --- Persistent SQLite & Historical Patrol Tests ---
 
@@ -324,6 +401,15 @@ class TestDroneSecurityAgent(unittest.TestCase):
             with self.assertRaises(ValueError):
                 agent2.process_patrol([VideoFrame(1, "Bad time", Telemetry("25:99", "garage", 12.0, 90))])
             agent2.indexer.conn.close()
+
+    def test_all_langgraph_nodes_mapped_to_loaded_skills(self) -> None:
+        """Verify every LangGraph node maps to an existing skill with YAML metadata."""
+        meta = load_skill_metadata()
+        self.assertGreaterEqual(len(meta), 6)
+        for node, skill_names in NODE_SKILL_MAP.items():
+            for skill_name in skill_names:
+                self.assertIn(skill_name, meta, f"Missing skill '{skill_name}' for node '{node}'")
+                self.assertTrue(meta[skill_name]["description"])
 
 
 if __name__ == "__main__":

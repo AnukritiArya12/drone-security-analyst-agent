@@ -6,7 +6,7 @@ Run locally:
 
 import streamlit as st
 
-from src.behaviour import list_loaded_skills, load_skill_policy
+from src.behaviour import NODE_SKILL_MAP, list_loaded_skills, load_skill_metadata, load_skill_policy
 from src.indexer import is_valid_timestamp
 from src.models import Telemetry, VideoFrame
 from src.pipeline import DroneSecurityAgent
@@ -213,7 +213,7 @@ def _render_logs_tab(report) -> None:
                     st.markdown(
                         f"**{b.label}** — {badge} "
                         f"(`visits={b.visit_count}`, `sightings={b.sighting_count}`, "
-                        f"`est. span={b.dwell_minutes}m`, `id={b.identity_confidence}`)"
+                        f"`est. span={b.dwell_minutes}m`, `id={b.identity_confidence}`, `risk={b.risk_score}`)"
                     )
                     st.caption("Reasons: " + "; ".join(b.reasons))
                     st.caption("Timeline: " + " → ".join(b.timeline))
@@ -325,13 +325,27 @@ def _render_architecture_tab(report) -> None:
     skills = list_loaded_skills()
     if skills:
         policy = load_skill_policy()
+        skill_meta = load_skill_metadata()
         st.info(
             f"**Active Agent Skills (`skills/`):** {', '.join(skills)} | "
             f"Thresholds: `dwell={policy['prolonged_dwell_minutes']}m`, "
             f"`visit_sep={policy['visit_separation_minutes']}m`, "
             f"`repeats={policy['repeat_visit_threshold']}`, "
-            f"`low_battery={policy['low_battery_threshold_pct']}%`"
+            f"`low_battery={policy['low_battery_threshold_pct']}%`, "
+            f"`unusual>={policy['unusual_min_score']}pts`, "
+            f"`suspicious>={policy['suspicious_min_score']}pts`"
         )
+        node_rows = [
+            {
+                "LangGraph Node": node,
+                "Assigned Skill(s)": ", ".join(skill_names),
+                "Skill File(s)": ", ".join(
+                    skill_meta.get(s, {}).get("file", s) for s in skill_names
+                ),
+            }
+            for node, skill_names in NODE_SKILL_MAP.items()
+        ]
+        _render_markdown_table(node_rows)
     st.markdown(
         """
         **1. 6-Node LangGraph Agent (`src/pipeline.py`):**

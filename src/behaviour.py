@@ -25,6 +25,17 @@ _DEFAULT_POLICY: Dict[str, int] = {
     "night_start_hour": 22,
     "night_end_hour": 5,
     "low_battery_threshold_pct": 20,
+    # Risk-score model (skills/behaviour_intelligence.md): points per "scored" signal and class cut-offs.
+    "points_day_loitering": 2,
+    "points_night_arrival": 3,
+    "points_prolonged_presence": 2,
+    "points_repeated_visits": 2,
+    "unusual_min_score": 2,
+    "suspicious_min_score": 5,
+}
+_DEFAULT_ZONE_POLICY: Dict[str, List[str]] = {
+    "loitering_sensitive_zones": ["gate", "restricted"],
+    "restricted_zones": ["restricted"],
 }
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
@@ -48,11 +59,71 @@ def load_skill_policy() -> Dict[str, int]:
     return policy
 
 
+def load_zone_policy() -> Dict[str, List[str]]:
+    """Read comma-separated zone keyword lists from skills/*.md with safe defaults.
+
+    Format inside a skill file (one line per key, plain words, no backticks around values):
+        - `loitering_sensitive_zones`: gate, restricted
+    """
+    zones = {k: list(v) for k, v in _DEFAULT_ZONE_POLICY.items()}
+    if not _SKILLS_DIR.exists():
+        return zones
+
+    for md_file in _SKILLS_DIR.glob("*.md"):
+        try:
+            text = md_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for key in _DEFAULT_ZONE_POLICY:
+            match = re.search(rf"`{key}`\s*:\s*([^\n`]+)", text)
+            if match:
+                words = [w.strip(" .*_").lower() for w in match.group(1).split(",")]
+                words = [w for w in words if w]
+                if words:
+                    zones[key] = words
+    return zones
+
+
 def list_loaded_skills() -> List[str]:
     """Return names of active skill files in skills/."""
     if not _SKILLS_DIR.exists():
         return []
     return sorted(p.name for p in _SKILLS_DIR.glob("*.md"))
+
+
+NODE_SKILL_MAP: Dict[str, List[str]] = {
+    "frame_analysis": ["entity-extraction"],
+    "context_analysis": ["behaviour-intelligence"],
+    "security_alert_detection": ["security-alerting", "drone-safety-rtd"],
+    "frame_indexing": ["frame-indexing"],
+    "evidence_verification": ["evidence-verification"],
+    "summary_and_qa": ["summary-and-qa"],
+}
+
+
+def load_skill_metadata() -> Dict[str, Dict[str, str]]:
+    """Parse YAML frontmatter (name, description) from each file in skills/."""
+    metadata: Dict[str, Dict[str, str]] = {}
+    if not _SKILLS_DIR.exists():
+        return metadata
+
+    for md_file in sorted(_SKILLS_DIR.glob("*.md")):
+        try:
+            text = md_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        fm_match = re.match(r"^---\s*\n(.*?)\n---", text, re.DOTALL)
+        if not fm_match:
+            continue
+        block = fm_match.group(1)
+        name_m = re.search(r"^name:\s*(.+)$", block, re.MULTILINE)
+        desc_m = re.search(r"^description:\s*(.+)$", block, re.MULTILINE)
+        skill_name = name_m.group(1).strip() if name_m else md_file.stem
+        metadata[skill_name] = {
+            "file": md_file.name,
+            "description": desc_m.group(1).strip() if desc_m else "",
+        }
+    return metadata
 
 
 def assess_behaviours(
@@ -96,8 +167,14 @@ def _assess_single_entity(
     prior_visits = historical_counts.get(key, 0) if identity_confidence == "confirmed" else 0
     timeline = [f"Frame {d.frame_id} ({d.zone} @ {d.timestamp}: {d.activity})" for d in ordered_dets]
 
-    suspicious_reasons: List[str] = []
-    unusual_indicators: Dict[str, str] = {}
+    zones = load_zone_policy()
+    sensitive_zones = zones["loitering_sensitive_zones"]
+    restricted_zones = zones["restricted_zones"]
+
+    # Signal ledger. "Critical" signals are strong on their own; "scored" signals are weak
+    # individually and only add risk points (see skills/behaviour_intelligence.md).
+    critical_reasons: List[str] = []
+    scored: Dict[str, str] = {}
     normal_reasons: List[str] = []
 
     is_authorized = any(d.authorized for d in dets)
@@ -108,22 +185,24 @@ def _assess_single_entity(
     for d in dets:
         zone_lower = d.zone.lower()
         is_night = _is_night(d.timestamp, policy)
+        in_sensitive_zone = any(k in zone_lower for k in sensitive_zones)
+        in_restricted_zone = any(k in zone_lower for k in restricted_zones)
 
         if d.activity == "climbing":
-            suspicious_reasons.append(f"climbing at {d.zone} ({d.timestamp})")
+            critical_reasons.append(f"climbing at {d.zone} ({d.timestamp})")
         if d.activity == "loitering":
-            if is_night or "gate" in zone_lower or "restricted" in zone_lower:
-                suspicious_reasons.append(f"loitering near {d.zone} ({d.timestamp})")
+            if is_night or in_sensitive_zone:
+                critical_reasons.append(f"loitering near {d.zone} ({d.timestamp})")
             else:
-                unusual_indicators.setdefault(
+                scored.setdefault(
                     "day_loitering", f"daytime loitering at {d.zone} ({d.timestamp})"
                 )
-        if "restricted" in zone_lower and d.object_type in ("person", "vehicle") and not is_authorized:
-            suspicious_reasons.append(f"unauthorized entry in {d.zone} ({d.timestamp})")
+        if in_restricted_zone and d.object_type in ("person", "vehicle") and not is_authorized:
+            critical_reasons.append(f"unauthorized entry in {d.zone} ({d.timestamp})")
         if d.object_type == "vehicle" and d.activity == "idling" and is_night and not is_authorized:
-            suspicious_reasons.append(f"nighttime idling at {d.zone} ({d.timestamp})")
+            critical_reasons.append(f"nighttime idling at {d.zone} ({d.timestamp})")
         elif is_night and not is_authorized and not is_delivery:
-            unusual_indicators.setdefault(
+            scored.setdefault(
                 "night_arrival", f"nighttime arrival at {d.zone} ({d.timestamp})"
             )
 
@@ -134,7 +213,7 @@ def _assess_single_entity(
         and not is_delivery
         and any(d.activity in ("parked", "idling", "spotted") for d in dets)
     ):
-        unusual_indicators["prolonged_presence"] = (
+        scored["prolonged_presence"] = (
             f"prolonged estimated observation span (~{dwell_minutes} min)"
         )
 
@@ -145,29 +224,32 @@ def _assess_single_entity(
         and not is_delivery
     ):
         noun = "separate visits" if identity_confidence == "confirmed" else "repeated sightings"
-        unusual_indicators["repeated_visits"] = f"{noun} ({visit_count} across patrol)"
+        scored["repeated_visits"] = f"{noun} ({visit_count} across patrol)"
+
+    # Risk score: sum of skill-configured points; any critical signal floors it at the SUSPICIOUS cut-off.
+    risk_score = sum(policy[f"points_{signal}"] for signal in scored)
+    if critical_reasons:
+        risk_score = max(risk_score, policy["suspicious_min_score"])
 
     if is_authorized:
         normal_reasons.append("entity explicitly marked authorized")
-    elif is_delivery and not suspicious_reasons:
+    elif is_delivery and not critical_reasons:
         normal_reasons.append("expected delivery activity")
-    elif prior_visits >= 2 and not suspicious_reasons and not unusual_indicators:
+    elif prior_visits >= 2 and not critical_reasons and not scored:
         normal_reasons.append(f"established harmless visitor ({prior_visits} prior patrols)")
 
-    unusual_reasons = list(unusual_indicators.values())
+    scored_reasons = list(scored.values())
 
-    # Require actual suspicious behaviour or >= 2 independent unusual categories (not just repeated weak signals).
-    if suspicious_reasons or (len(unusual_indicators) >= 2 and "night_arrival" in unusual_indicators and (
-        "prolonged_presence" in unusual_indicators or "repeated_visits" in unusual_indicators
-    )):
+    # Decision order matters: SUSPICIOUS > authorized NORMAL > UNUSUAL > other NORMAL > UNKNOWN.
+    if risk_score >= policy["suspicious_min_score"]:
         classification = "SUSPICIOUS"
-        reasons = suspicious_reasons + unusual_reasons
-    elif is_authorized and not suspicious_reasons:
+        reasons = critical_reasons + scored_reasons
+    elif is_authorized:
         classification = "NORMAL"
         reasons = normal_reasons
-    elif unusual_reasons:
+    elif risk_score >= policy["unusual_min_score"]:
         classification = "UNUSUAL"
-        reasons = unusual_reasons
+        reasons = scored_reasons
     elif normal_reasons:
         classification = "NORMAL"
         reasons = normal_reasons
@@ -187,6 +269,7 @@ def _assess_single_entity(
         reasons=reasons,
         sighting_count=sighting_count,
         identity_confidence=identity_confidence,
+        risk_score=risk_score,
     )
 
 
