@@ -1,3 +1,8 @@
+---
+name: drone-agent-workflow
+description: End-to-end 6-node LangGraph workflow, input validation, conditional routing, and orchestration for the Drone Security Analyst Agent.
+---
+
 # Skill: Drone Security Analyst Agent — End-to-End Workflow
 
 ## 1. Purpose & Responsibilities

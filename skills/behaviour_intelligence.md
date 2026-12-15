@@ -1,3 +1,8 @@
+---
+name: behaviour-intelligence
+description: Configurable behaviour classification (NORMAL, UNKNOWN, UNUSUAL, SUSPICIOUS), midnight-rollover observation span, separate-visit counting, and security alert rules.
+---
+
 # Skill: Behaviour Intelligence & Threat Triage
 
 ## 1. Purpose & Responsibilities

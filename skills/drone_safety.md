@@ -1,3 +1,8 @@
+---
+name: drone-safety-rtd
+description: Configurable drone hardware safety policy for raising LOW severity Return-to-Dock (RTD) alerts when battery drops at or below threshold while actively patrolling.
+---
+
 # Skill: Drone Safety & Return-to-Dock (RTD)
 
 ## 1. Purpose & Responsibilities

@@ -1,3 +1,8 @@
+---
+name: sqlite-indexing-and-qa
+description: Persistent multi-patrol SQLite indexing, legacy migration, evidence-reference verification, and evidence-grounded follow-up Q&A routing.
+---
+
 # Skill: Persistent SQLite Indexing, Evidence Verification & Grounded Q&A
 
 ## 1. Purpose & Responsibilities

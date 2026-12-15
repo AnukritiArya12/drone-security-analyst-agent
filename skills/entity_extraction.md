@@ -1,3 +1,8 @@
+---
+name: entity-extraction
+description: Clause-level extraction of vehicles, people, packages, animals, activity verbs, license plates/IDs, and entity-specific authorization from simulated frames.
+---
+
 # Skill: Entity, Activity, Identifier & Authorization Extraction
 
 ## 1. Purpose & Responsibilities
