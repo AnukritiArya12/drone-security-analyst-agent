@@ -4,6 +4,8 @@ Run locally:
     streamlit run app.py
 """
 
+from pathlib import Path
+
 import streamlit as st
 
 from src.behaviour import NODE_SKILL_MAP, list_loaded_skills, load_skill_metadata, load_skill_policy
@@ -11,6 +13,8 @@ from src.indexer import is_valid_timestamp
 from src.models import Telemetry, VideoFrame
 from src.pipeline import DroneSecurityAgent
 from src.simulator import get_scenarios
+
+_DB_PATH = str(Path(__file__).resolve().parent / "patrols.db")
 
 st.set_page_config(
     page_title="Drone Security Analyst Agent",
@@ -22,7 +26,7 @@ st.set_page_config(
 def _init_state() -> None:
     """Initialize agent and cached patrol state in Streamlit session state."""
     if "agent" not in st.session_state:
-        st.session_state.agent = DroneSecurityAgent()
+        st.session_state.agent = DroneSecurityAgent(db_path=_DB_PATH)
     if "custom_frames" not in st.session_state:
         st.session_state.custom_frames = []
     if "qa_history" not in st.session_state:
@@ -75,10 +79,17 @@ def main() -> None:
 
         base_frames = list(scenarios[selected_name])
 
-        if st.button("Reset Custom Frames", width="stretch"):
+        col_r1, col_r2 = st.columns(2)
+        if col_r1.button("Reset Custom Frames", width="stretch"):
             st.session_state.custom_frames = []
             st.session_state.qa_history = []
             st.session_state.patrol_signature = None
+        if col_r2.button("Clear History", width="stretch"):
+            st.session_state.agent.indexer.clear()
+            st.session_state.custom_frames = []
+            st.session_state.qa_history = []
+            st.session_state.patrol_signature = None
+            st.session_state.cached_report = None
 
         st.divider()
         st.header("2. Inject Custom Frame")
